@@ -123,7 +123,8 @@ with TsvReader.from_path[MyData](f"{path}.gz", header=False) as reader:
 With `atomic=True`, a writer from `from_path` writes a temporary file beside its path and moves it into place when closed, so the path never holds a partial file.
 The temporary file's name starts with a dot, which hides it on POSIX systems only.
 If the `with` block raises, the temporary file is removed and the path is left as it was.
-A generator left before it finishes raises `GeneratorExit` inside its `with` block, so its temporary file is removed too.
+A generator closed before it finishes raises `GeneratorExit` inside its `with` block, so its temporary file is removed too.
+Breaking out of a loop over a generator does not close it, so call its `close`, e.g. with `contextlib.closing`, to remove the file then.
 
 ```python
 from contextlib import suppress
@@ -155,6 +156,7 @@ The temporary file is made in the same directory, so writing atomically needs wr
 Pipes and devices, such as FIFOs, `/dev/stdout`, and `NUL` on Windows, cannot be replaced, so they are written in place.
 What was written to them cannot be taken back, so neither `discard` nor an error in the `with` block restores them: either one closes the file with what has been written so far, without a pending header.
 A writer that is never closed or discarded has its temporary file removed when it is garbage collected or the program exits, though not when a forked child process exits.
+As with any buffered file, a forked child inherits records written but not yet flushed and may write them again as it exits, so a child that does not use the writer should leave with `os._exit`.
 A writer must not be closed or discarded from several threads at once.
 
 ### Missing Values

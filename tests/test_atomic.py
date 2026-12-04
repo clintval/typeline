@@ -474,6 +474,30 @@ def test_atomic_writer_gives_its_temporary_file_the_mode_of_the_file_it_replaces
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX permissions")
+def test_atomic_writer_creates_its_temporary_file_private_when_it_replaces_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that a file replacing another is private even before it is given that file's mode."""
+    path = tmp_path / "samples.tsv"
+    _ = path.write_text(OLD)
+    path.chmod(0o644)
+    umask = os.umask(0o022)
+
+    def leave_mode(_target: Path, _sink: Any, _staged: Path) -> None:
+        return None
+
+    monkeypatch.setattr("typeline._files._copy_mode", leave_mode)
+
+    try:
+        with TsvWriter.from_path[Sample](path, atomic=True) as writer:
+            (staged,) = [p for p in tmp_path.iterdir() if p.name != path.name]
+            assert stat.S_IMODE(staged.stat().st_mode) == 0o600
+            writer.discard()
+    finally:
+        _ = os.umask(umask)
+
+
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork here")
 def test_atomic_writer_keeps_its_file_when_a_forked_child_exits(tmp_path: Path) -> None:
     """Test that a forked child exiting normally leaves its parent's temporary file alone."""

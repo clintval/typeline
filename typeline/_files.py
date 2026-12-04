@@ -9,6 +9,7 @@ import stat
 import weakref
 from collections.abc import Callable
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from secrets import token_hex
 from typing import IO
@@ -208,13 +209,13 @@ def _as_given(error: OSError, given: Path) -> OSError:
     return OSError(error.errno, error.strerror, str(given))
 
 
-def _create_beside(target: Path, given: Path) -> tuple[IO[bytes], Path]:
+def _create_beside(target: Path, given: Path, mode: int) -> tuple[IO[bytes], Path]:
     """Create a new file beside a target, under a name starting with a dot and ending in `.tmp`."""
     attempts = 0
     while True:
         staged = target.with_name(f".{target.name}.{token_hex(4)}.tmp")
         try:
-            return staged.open("xb"), staged
+            return open(staged, "xb", opener=partial(os.open, mode=mode)), staged
         except FileExistsError:
             attempts += 1
             if attempts == STAGING_ATTEMPTS:
@@ -239,7 +240,8 @@ class StagedFile:
     """A file written beside a path, which takes the place of the path only when kept.
 
     Its name starts with a dot, which hides it on POSIX systems only. It is removed when discarded,
-    or when it is collected or the program exits first, but not when a forked child exits.
+    or when it is collected or the program exits first, but not when a forked child exits. One
+    replacing a file is made private, then given that file's mode before anything is written.
     Keeping or discarding it from several threads at once is not safe.
     """
 
@@ -248,7 +250,7 @@ class StagedFile:
         self._path: Path = path.resolve()
         if self._path.exists() and not os.access(self._path, os.W_OK):
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
-        sink, staged = _create_beside(self._path, path)
+        sink, staged = _create_beside(self._path, path, 0o600 if self._path.exists() else 0o666)
         self._staged: Path = staged
         compression = SUFFIXES.get(path.suffix)
         try:
