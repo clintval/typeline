@@ -253,3 +253,48 @@ def test_open_for_reading_reads_a_fifo(
     with writing_to_fifo(fifo, compress(TEXT.encode())):
         with open_for_reading(fifo) as handle:
             assert handle.read() == TEXT
+
+
+def test_atomic_writer_writes_a_fifo_in_place(fifo: Path) -> None:
+    """Test that an atomic writer writes into a named pipe, which it cannot replace."""
+    received = bytearray()
+
+    with (
+        reading_from_fifo(fifo, received),
+        TsvWriter.from_path[Sample](fifo, header=True, atomic=True) as writer,
+    ):
+        writer.write_all(RECORDS)
+
+    assert bytes(received).decode() == TEXT.replace("\n", os.linesep)
+    assert [path.name for path in fifo.parent.iterdir()] == [fifo.name]
+
+
+def test_atomic_writer_writes_dev_stdout_in_place_when_it_is_a_file(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Test that `/dev/stdout` is written in place even when standard output is a regular file."""
+    assert Path("/dev/stdout").is_file()
+
+    with TsvWriter.from_path[Sample]("/dev/stdout", header=True, atomic=True) as writer:
+        writer.write_all(RECORDS)
+
+    assert capfd.readouterr().out == TEXT
+
+
+def test_atomic_writer_writes_a_link_to_a_descriptor_of_a_file_in_place(tmp_path: Path) -> None:
+    """Test that a link to the `/dev/fd` path of an open file is written through the descriptor."""
+    path = tmp_path / "samples.tsv"
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT)
+    inode = path.stat().st_ino
+    link = tmp_path / "link.tsv"
+    link.symlink_to(f"/dev/fd/{descriptor}")
+
+    try:
+        with TsvWriter.from_path[Sample](link, header=True, atomic=True) as writer:
+            writer.write_all(RECORDS)
+    finally:
+        os.close(descriptor)
+
+    assert path.read_text() == TEXT
+    assert path.stat().st_ino == inode
+    assert sorted(p.name for p in tmp_path.iterdir()) == [link.name, path.name]

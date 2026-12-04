@@ -118,6 +118,26 @@ with TsvReader.from_path[MyData](f"{path}.gz", header=False) as reader:
     assert list(reader) == [MyData(10, "test1", 0.2)]
 ```
 
+### Writing Atomically
+
+With `atomic=True`, a writer from `from_path` writes a hidden file beside its path and moves it into place when closed, so the path never holds a partial file.
+If the `with` block raises, the hidden file is removed and the path is left as it was.
+
+```python
+from contextlib import suppress
+
+with suppress(RuntimeError), TsvWriter.from_path[MyData](path, atomic=True) as writer:
+    writer.write(MyData(30, "test3", 0.4))
+    raise RuntimeError("the run failed partway")
+
+assert list(TsvReader.from_path[MyData](path)) == records
+```
+
+Nothing appears at the path until the writer is closed, so a program following the file as it grows sees nothing until then.
+A replaced file keeps its permissions but not its owner or hard links, and a symbolic link to it stays a link.
+Pipes and devices, such as FIFOs and `/dev/stdout`, cannot be replaced, so they are written in place.
+Outside a `with` block, calling `close` moves the file into place, even after an error.
+
 ### Missing Values
 
 `None` is written as the `none_field`, an empty field by default.

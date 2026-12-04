@@ -1,10 +1,17 @@
 import bz2
+import errno
 import gzip
 import io
 import lzma
+import os
 import re
+import shutil
+import stat
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
+from secrets import token_hex
+from typing import IO
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import TextIO
@@ -37,6 +44,13 @@ DECOMPRESSORS: dict[str, Callable[[io.BufferedReader], Any]] = {
 }
 """How to decompress a stream of each compression format, which leaves the stream open."""
 
+COMPRESSORS: dict[str, Callable[[IO[bytes], str], Any]] = {
+    "gzip": lambda sink, name: gzip.GzipFile(filename=name, mode="wb", fileobj=sink),
+    "bzip2": lambda sink, _: bz2.BZ2File(sink, "wb"),
+    "xz": lambda sink, _: lzma.LZMAFile(sink, "wb"),
+}
+"""How to compress into a stream in each format, as a file of a name would be, leaving it open."""
+
 
 class _Prefixed(io.RawIOBase):
     """A stream of bytes already read from a stream, followed by the rest of that stream."""
@@ -61,11 +75,11 @@ class _Prefixed(io.RawIOBase):
 
 
 class _TextFile(io.TextIOWrapper):
-    """UTF-8 text read from an open file, named after the file and closing it when closed."""
+    """UTF-8 text on an open file, named after the file and closing it when closed."""
 
-    def __init__(self, stream: Any, source: io.BufferedReader) -> None:
-        super().__init__(stream, encoding="utf-8-sig", newline="")
-        self._source: io.BufferedReader = source
+    def __init__(self, stream: Any, source: IO[bytes], *, encoding: str) -> None:
+        super().__init__(stream, encoding=encoding, newline="")
+        self._source: IO[bytes] = source
 
     @property
     @override
@@ -123,7 +137,7 @@ def open_for_reading(path: Path | str) -> TextIO:
             (name for name, signature in SIGNATURES.items() if signature.match(start)), None
         )
         buffer: Any = stream if compression is None else DECOMPRESSORS[compression](stream)
-        return _TextFile(buffer, source)
+        return _TextFile(buffer, source, encoding="utf-8-sig")
     except BaseException:
         source.close()
         raise
@@ -136,3 +150,60 @@ def open_for_writing(path: Path | str) -> TextIO:
     opener = Path.open if compression is None else OPENERS[compression]
     handle: TextIO = opener(path, "wt", encoding="utf-8", newline="")
     return handle
+
+
+def is_replaceable(path: Path) -> bool:
+    """Whether a path is a regular file, or nothing yet, rather than a pipe, device, or descriptor.
+
+    A path through `/dev` or `/proc`, like `/dev/stdout`, can reach a regular file that only an
+    open descriptor may write to, so it is never replaced.
+    """
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            return False
+    except FileNotFoundError:
+        return True
+    while True:
+        if os.name == "posix" and path.absolute().parts[1:2] in {("dev",), ("proc",)}:
+            return False
+        if not path.is_symlink():
+            return True
+        path = path.parent / path.readlink()
+
+
+class StagedFile:
+    """A hidden file written beside a path, which takes the place of the path only when kept."""
+
+    def __init__(self, path: Path) -> None:
+        self._path: Path = path.resolve()
+        if self._path.exists() and not os.access(self._path, os.W_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        self._staged: Path = self._path.with_name(f".{self._path.name}.{token_hex(4)}.tmp")
+        compression = SUFFIXES.get(path.suffix)
+        sink = self._staged.open("xb")
+        try:
+            stream = sink if compression is None else COMPRESSORS[compression](sink, str(path))
+            self.handle: TextIO = _TextFile(stream, sink, encoding="utf-8")
+        except BaseException:
+            sink.close()
+            self._staged.unlink()
+            raise
+
+    def keep(self) -> None:
+        """Close the file and move it into place, with the permissions of any file it replaces."""
+        try:
+            self.handle.close()
+            with suppress(FileNotFoundError):
+                shutil.copymode(self._path, self._staged)
+            _ = self._staged.replace(self._path)
+        except BaseException:
+            self._staged.unlink(missing_ok=True)
+            raise
+
+    def discard(self) -> None:
+        """Close and remove the file, leaving the path as it was."""
+        try:
+            with suppress(OSError):
+                self.handle.close()
+        finally:
+            self._staged.unlink(missing_ok=True)
