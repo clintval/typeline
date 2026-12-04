@@ -1,4 +1,5 @@
 import re
+from collections import Counter
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -28,6 +29,7 @@ from ._comment import Comment
 from ._comment import comment_prefixes_of
 from ._counter_columns import CounterFields
 from ._data_types import RecordType
+from ._data_types import accepts_none
 from ._data_types import extra_columns_field
 from ._data_types import field_types
 from ._data_types import find_codec
@@ -66,6 +68,9 @@ class WriterOptions(TypedDict, total=False, closed=True):
     quoting: bool
     """Whether fields are quoted when needed, as in CSV, or never, for formats without quoting."""
 
+    extra_column_names: Sequence[str] | None
+    """The columns of a `NamedExtraColumns` field, in header order, which records may leave out."""
+
 
 LINE_BREAK: re.Pattern[str] = re.compile(r"\r\n|\r|\n")
 """The line breaks a reader splits lines at."""
@@ -95,6 +100,7 @@ class DelimitedDataWriter(
         enc_hook: Callable[[Any], Any] | None = None,
         comment_prefixes: Sequence[str] = DEFAULT_COMMENT_PREFIXES,
         quoting: bool = True,
+        extra_column_names: Sequence[str] | None = None,
     ) -> None:
         """Instantiate a new delimited record writer.
 
@@ -112,6 +118,11 @@ class DelimitedDataWriter(
                 comment lines written without one.
             quoting: whether fields are quoted when needed, or never; without quoting, text
                 holding the delimiter or a line break cannot be written and is refused.
+            extra_column_names: the columns of a `NamedExtraColumns` field, in header order. A
+                record may leave any of them out, which is written as None, so the field's value
+                type must allow None; a record may not hold another column. Without them, the
+                columns are those of the first record written, and every record after it must
+                hold the same ones.
         """
         record_type = cast(type[RecordType], self._bound_record_type())
 
@@ -140,6 +151,9 @@ class DelimitedDataWriter(
             for column in counters.columns_of(name, column_of)
         ]
         self._header: tuple[str, ...] = tuple(column for _, column in layout)
+        declared = _declared_column_names(
+            extra_column_names, record_type, extra_field, named_type, layout, codecs
+        )
         fields: list[tuple[str, str, str, Any, str]] = []
         for name, field_type in field_type_map.items():
             if name == extra_field:
@@ -165,6 +179,7 @@ class DelimitedDataWriter(
                     f"field '{extra_field}' of type {type_name(named_type)}",
                 ),
                 list(self._header),
+                declared,
             ),
             JSONEncoder(enc_hook=enc_hook).encode,
             self.delimiter,
@@ -174,7 +189,7 @@ class DelimitedDataWriter(
             [f"field '{name}'{in_column(name, column)}" for name, column in layout],
         )
         if header and not quoting:
-            _ = self._formatter.line(self._header)
+            _ = self._formatter.line([*self._header, *(declared or [])])
 
     @override
     def __enter__(self) -> Self:
@@ -209,7 +224,8 @@ class DelimitedDataWriter(
         """Write every record in order, after the header when `header=True`.
 
         The header is written as this starts, so it is written even when there are no records. With
-        a `NamedExtraColumns` field, it is written with the first record, which names those columns.
+        a `NamedExtraColumns` field whose columns were not given in `extra_column_names`, it is
+        written with the first record instead, since that record holds those columns.
         """
         if self._header_pending and self._formatter.extra_names() is None:
             records = iter(records)
@@ -229,7 +245,8 @@ class DelimitedDataWriter(
 
         With `header=True`, the header is written only once, so this writes it now if it has not
         been written yet, and otherwise does nothing. With a `NamedExtraColumns` field, the header
-        names the columns of the first record written, so it cannot be written before that record.
+        lists its `extra_column_names`, or else the columns of the first record written, so without
+        `extra_column_names` it cannot be written before that record.
         """
         if self._writes_header and not self._header_pending:
             return
@@ -237,7 +254,8 @@ class DelimitedDataWriter(
         if names is None:
             raise ValueError(
                 f"Cannot write the header of {self._record_name} before its first record, which"
-                + f" names the columns of its NamedExtraColumns field '{self._named_field}'!"
+                + f" holds the columns of its NamedExtraColumns field '{self._named_field}'!"
+                + " Declare them with extra_column_names to write the header first."
             )
         self._write_header(names)
 
@@ -292,6 +310,60 @@ class DelimitedDataWriter(
         except BaseException:
             handle.close()
             raise
+
+
+def _declared_column_names(
+    extra_column_names: object,
+    record_type: type[Any],
+    extra_field: str | None,
+    named_type: Any | None,
+    layout: list[tuple[str, str]],
+    codecs: Codecs,
+) -> list[str] | None:
+    """Check the declared columns of a `NamedExtraColumns` field, if any were declared.
+
+    Raises:
+        TypeError: if the columns are not a sequence of strings.
+        ValueError: if the record has no `NamedExtraColumns` field, if its value type cannot be
+            None, if a column is empty or declared twice, or if another field has the column.
+    """
+    if extra_column_names is None:
+        return None
+    record = record_type.__name__
+    if extra_field is None or named_type is None:
+        raise ValueError(
+            f"Cannot declare extra_column_names for {record}, which has no NamedExtraColumns field!"
+        )
+    if not isinstance(extra_column_names, Sequence) or isinstance(extra_column_names, str):
+        raise TypeError(
+            f"The extra_column_names of {record} must be a sequence of strings, not"
+            + f" {type(extra_column_names).__name__}!"
+        )
+    columns = list(extra_column_names)
+    if not all(isinstance(column, str) for column in columns):
+        raise TypeError(
+            f"The extra_column_names of {record} must be a sequence of strings, not {columns!r}!"
+        )
+    names = cast(list[str], columns)
+    if "" in names:
+        raise ValueError(f"The extra_column_names of {record} hold an empty name!")
+    codec = find_codec(named_type, codecs)
+    if not accepts_none(named_type) and (codec is None or codec.missing is None):
+        raise ValueError(
+            f"Cannot declare extra_column_names for {record}, since a column a record leaves out is"
+            + f" written as None, which its NamedExtraColumns field '{extra_field}' of type"
+            + f" {type_name(named_type)} does not allow!"
+        )
+    repeated = sorted(name for name, count in Counter(names).items() if count > 1)
+    if repeated:
+        raise ValueError(f"The extra_column_names of {record} repeat a name: {repeated}!")
+    header = {column for _, column in layout}
+    taken = [name for name in names if name in header]
+    if taken:
+        raise ValueError(
+            f"The extra_column_names of {record} include columns of other fields: {taken}!"
+        )
+    return names
 
 
 def _out_spec(

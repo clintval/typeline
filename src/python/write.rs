@@ -124,6 +124,8 @@ impl OutField {
 }
 
 /// A field that holds columns by name, each written as a value of one type.
+///
+/// Its columns are declared up front, or else are those of the first record written.
 struct Named {
     name: Py<PyString>,
     out: Out,
@@ -131,6 +133,7 @@ struct Named {
     label: String,
     taken: HashSet<String>,
     keys: OnceLock<Vec<String>>,
+    declared: bool,
 }
 
 impl Named {
@@ -204,7 +207,7 @@ impl RecordFormatter {
         record_type: Bound<'_, PyType>,
         fields: Vec<OutFieldSpec<'_>>,
         extra: Option<Bound<'_, PyString>>,
-        named: Option<(OutFieldSpec<'_>, Vec<String>)>,
+        named: Option<(OutFieldSpec<'_>, Vec<String>, Option<Vec<String>>)>,
         encode: Bound<'_, PyAny>,
         delimiter: char,
         line_end: String,
@@ -224,13 +227,14 @@ impl RecordFormatter {
             })
             .collect::<PyResult<Vec<_>>>()?;
         let named = match named {
-            Some(((name, out, none, details, label), taken)) => Some(Named {
+            Some(((name, out, none, details, label), taken, declared)) => Some(Named {
                 name: name.unbind(),
                 out: Out::new(&out, details.as_ref())?,
                 none: none.unbind(),
                 label,
                 taken: taken.into_iter().collect(),
-                keys: OnceLock::new(),
+                declared: declared.is_some(),
+                keys: declared.map_or_else(OnceLock::new, OnceLock::from),
             }),
             None => None,
         };
@@ -256,8 +260,8 @@ impl RecordFormatter {
         Ok(line)
     }
 
-    /// The names of the columns a field holds by name, as the first record written named them:
-    /// None before then, and none at all for a record without such a field.
+    /// The names of the columns a field holds by name, as declared or as the first record written
+    /// held them: None before then, and none at all for a record without such a field.
     fn extra_names(&self) -> Option<Vec<String>> {
         match &self.named {
             Some(named) => named.keys.get().cloned(),
@@ -396,6 +400,11 @@ impl RecordFormatter {
                 held.repr()?
             )));
         };
+        if named.declared {
+            return self
+                .declared_pieces(py, named, values, pieces)
+                .map(|()| None);
+        }
         let found = values
             .keys()
             .iter()
@@ -435,6 +444,48 @@ impl RecordFormatter {
             );
         }
         Ok(first.then_some(found))
+    }
+
+    /// Writes the declared columns a field holds by name, in declared order, writing a column a
+    /// record leaves out as None and refusing a column that was not declared.
+    fn declared_pieces<'py>(
+        &self,
+        py: Python<'py>,
+        named: &Named,
+        values: &Bound<'py, PyDict>,
+        pieces: &mut Vec<Piece<'py>>,
+    ) -> PyResult<()> {
+        let keys = named.keys.get().map_or(&[][..], Vec::as_slice);
+        let mut held = 0;
+        for key in keys {
+            let piece = match values.get_item(key)? {
+                Some(value) => {
+                    held += 1;
+                    self.written(py, &named.out, named.none.bind(py), value)
+                        .map_err(|error| named.unwritable(py, key, error))?
+                }
+                None => Piece::Object(named.none.bind(py).clone()),
+            };
+            pieces.push(piece);
+        }
+        if held == values.len() {
+            return Ok(());
+        }
+        let undeclared = values
+            .keys()
+            .iter()
+            .filter(|key| {
+                key.extract::<String>()
+                    .map_or(true, |key| !keys.contains(&key))
+            })
+            .collect::<Vec<_>>();
+        Err(PyValueError::new_err(format!(
+            "The NamedExtraColumns field '{}' of {} holds columns that were not declared in \
+             extra_column_names: {}!",
+            named.name.bind(py),
+            self.record_name,
+            PyList::new(py, undeclared)?.repr()?,
+        )))
     }
 
     /// Writes a value as its none text when None, else with a codec or natively.
