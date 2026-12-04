@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import stat
+import weakref
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -152,27 +153,53 @@ def open_for_writing(path: Path | str) -> TextIO:
     return handle
 
 
+DESCRIPTORS: tuple[str, ...] = (
+    "/dev/stdin",
+    "/dev/stdout",
+    "/dev/stderr",
+    "/dev/fd/*",
+    "/proc/*/fd/*",
+    "/proc/*/task/*/fd/*",
+)
+"""Paths reaching a file through an open descriptor, which only that descriptor may write."""
+
+
 def is_replaceable(path: Path) -> bool:
     """Whether a path is a regular file, or nothing yet, rather than a pipe, device, or descriptor.
 
-    A path through `/dev` or `/proc`, like `/dev/stdout`, can reach a regular file that only an
-    open descriptor may write to, so it is never replaced.
+    A path like `/dev/stdout` can reach a regular file that only an open descriptor may write to, so
+    a path reaching one of the `DESCRIPTORS`, directly or through symbolic links, is never replaced.
     """
     try:
         if not stat.S_ISREG(path.stat().st_mode):
             return False
     except FileNotFoundError:
         return True
+    if os.name != "posix":
+        return True
     while True:
-        if os.name == "posix" and path.absolute().parts[1:2] in {("dev",), ("proc",)}:
+        path = path.parent.resolve() / path.name
+        if any(path.match(pattern) for pattern in DESCRIPTORS):
             return False
         if not path.is_symlink():
             return True
         path = path.parent / path.readlink()
 
 
+def _close_and_remove(handle: TextIO, staged: Path) -> None:
+    """Close a staged file and remove it, ignoring a failure to close it."""
+    try:
+        with suppress(OSError):
+            handle.close()
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 class StagedFile:
-    """A hidden file written beside a path, which takes the place of the path only when kept."""
+    """A hidden file written beside a path, which takes the place of the path only when kept.
+
+    The hidden file is removed when discarded, or when it is collected or the program exits first.
+    """
 
     def __init__(self, path: Path) -> None:
         self._path: Path = path.resolve()
@@ -180,7 +207,10 @@ class StagedFile:
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
         self._staged: Path = self._path.with_name(f".{self._path.name}.{token_hex(4)}.tmp")
         compression = SUFFIXES.get(path.suffix)
-        sink = self._staged.open("xb")
+        try:
+            sink = self._staged.open("xb")
+        except OSError as error:
+            raise OSError(error.errno, error.strerror, str(path)) from error
         try:
             stream = sink if compression is None else COMPRESSORS[compression](sink, str(path))
             self.handle: TextIO = _TextFile(stream, sink, encoding="utf-8")
@@ -188,6 +218,9 @@ class StagedFile:
             sink.close()
             self._staged.unlink()
             raise
+        self._remove: weakref.finalize[[TextIO, Path], StagedFile] = weakref.finalize(
+            self, _close_and_remove, self.handle, self._staged
+        )
 
     def keep(self) -> None:
         """Close the file and move it into place, with the permissions of any file it replaces."""
@@ -197,13 +230,10 @@ class StagedFile:
                 shutil.copymode(self._path, self._staged)
             _ = self._staged.replace(self._path)
         except BaseException:
-            self._staged.unlink(missing_ok=True)
+            _ = self._remove()
             raise
+        _ = self._remove.detach()
 
     def discard(self) -> None:
         """Close and remove the file, leaving the path as it was."""
-        try:
-            with suppress(OSError):
-                self.handle.close()
-        finally:
-            self._staged.unlink(missing_ok=True)
+        _ = self._remove()

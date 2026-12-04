@@ -1,10 +1,14 @@
 import bz2
+import errno
+import gc
 import gzip
 import lzma
 import os
 import stat
 import sys
 from collections.abc import Callable
+from collections.abc import Generator
+from contextlib import closing
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -246,4 +250,167 @@ def test_atomic_writer_removes_its_file_when_its_compressor_fails(
     with pytest.raises(OSError, match="no compressor"):
         _ = TsvWriter.from_path[Sample](tmp_path / "samples.tsv.gz", atomic=True)
 
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_atomic_writer_discarded_outside_a_with_block_leaves_the_path_as_it_was(
+    tmp_path: Path, existing: bool
+) -> None:
+    """Test that discard removes the hidden file, and that closing afterward does nothing."""
+    path = tmp_path / "samples.tsv"
+    if existing:
+        _ = path.write_text(OLD)
+
+    with closing(TsvWriter.from_path[Sample](path, header=True, atomic=True)) as writer:
+        writer.write(RECORDS[0])
+        writer.discard()
+
+    assert [p.name for p in tmp_path.iterdir()] == ([path.name] if existing else [])
+    assert not existing or path.read_text() == OLD
+
+
+def test_writer_in_place_discarded_closes_its_file_without_a_pending_header(
+    tmp_path: Path,
+) -> None:
+    """Test that discarding a writer in place closes it with what was written, and no header."""
+    path = tmp_path / "samples.tsv"
+    writer = TsvWriter.from_path[Sample](path, header=True)
+    writer.write_comment("partial")
+    writer.discard()
+    writer.close()
+
+    assert path.read_text() == f"# partial{os.linesep}"
+
+
+def test_atomic_writer_never_closed_removes_its_file_when_collected(tmp_path: Path) -> None:
+    """Test that a writer collected without being closed leaves no hidden file behind."""
+    path = tmp_path / "samples.tsv"
+    writer = TsvWriter.from_path[Sample](path, header=True, atomic=True)
+    writer.write_all(RECORDS)
+    assert len(list(tmp_path.iterdir())) == 1
+
+    del writer
+    _ = gc.collect()
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit, GeneratorExit])
+def test_atomic_writer_leaves_the_path_as_it_was_on_a_base_exception(
+    tmp_path: Path, error: type[BaseException]
+) -> None:
+    """Test that an interrupt or exit inside the with block also removes the hidden file."""
+    path = tmp_path / "samples.tsv"
+    _ = path.write_text(OLD)
+
+    with pytest.raises(error), TsvWriter.from_path[Sample](path, atomic=True) as writer:
+        writer.write_all(RECORDS)
+        raise error
+
+    assert path.read_text() == OLD
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
+def test_atomic_writer_in_a_generator_left_early_leaves_the_path_as_it_was(
+    tmp_path: Path,
+) -> None:
+    """Test that closing a generator before it finishes removes the hidden file it was writing."""
+    path = tmp_path / "samples.tsv"
+
+    def write_each() -> Generator[Sample]:
+        with TsvWriter.from_path[Sample](path, atomic=True) as writer:
+            for record in RECORDS:
+                writer.write(record)
+                yield record
+
+    records = write_each()
+    _ = next(records)
+    records.close()
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_atomic_writer_removes_its_file_when_it_cannot_be_flushed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that a flush that fails as the file is kept leaves the path as it was."""
+    path = tmp_path / "samples.tsv"
+    _ = path.write_text(OLD)
+    writer = TsvWriter.from_path[Sample](path, atomic=True)
+    writer.write_all(RECORDS)
+
+    def refuse() -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(writer._handle, "flush", refuse)  # pyright: ignore[reportPrivateUsage]
+
+    with pytest.raises(OSError, match="disk full"):
+        writer.close()
+
+    assert path.read_text() == OLD
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Symbolic links need privileges on Windows")
+def test_atomic_writer_creates_the_missing_target_of_a_dangling_symbolic_link(
+    tmp_path: Path,
+) -> None:
+    """Test that a link to a file not yet written stays a link, to the new file."""
+    target = tmp_path / "data" / "samples.tsv"
+    target.parent.mkdir()
+    link = tmp_path / "samples.tsv"
+    link.symlink_to(target)
+
+    with TsvWriter.from_path[Sample](link, header=True, atomic=True) as writer:
+        writer.write_all(RECORDS)
+
+    assert link.is_symlink()
+    assert list(TsvReader.from_path[Sample](target)) == RECORDS
+    assert [p.name for p in target.parent.iterdir()] == [target.name]
+
+
+def test_atomic_writer_refers_to_its_path_when_the_directory_is_missing(tmp_path: Path) -> None:
+    """Test that a missing directory is reported for the path given, not the hidden file."""
+    path = tmp_path / "missing" / "samples.tsv"
+
+    with pytest.raises(FileNotFoundError) as error:
+        _ = TsvWriter.from_path[Sample](path, atomic=True)
+
+    assert error.value.filename == str(path)
+    assert ".tmp" not in str(error.value)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX permissions")
+@pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="root may write any file")
+def test_atomic_writer_refers_to_its_path_when_the_directory_is_read_only(tmp_path: Path) -> None:
+    """Test that a writable file in a read-only directory is refused for the path given."""
+    folder = tmp_path / "data"
+    folder.mkdir()
+    path = folder / "samples.tsv"
+    _ = path.write_text(OLD)
+    folder.chmod(0o555)
+
+    try:
+        with pytest.raises(PermissionError) as error:
+            _ = TsvWriter.from_path[Sample](path, atomic=True)
+        assert error.value.filename == str(path)
+        assert path.read_text() == OLD
+        assert [p.name for p in folder.iterdir()] == [path.name]
+    finally:
+        folder.chmod(0o755)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows limits the whole path instead")
+def test_atomic_writer_refers_to_its_path_when_the_hidden_name_is_too_long(
+    tmp_path: Path,
+) -> None:
+    """Test that a name too long once the hidden file's affixes are added is reported as given."""
+    path = tmp_path / f"{'a' * 250}.tsv"
+
+    with pytest.raises(OSError) as error:
+        _ = TsvWriter.from_path[Sample](path, atomic=True)
+
+    assert error.value.errno == errno.ENAMETOOLONG
+    assert error.value.filename == str(path)
     assert list(tmp_path.iterdir()) == []

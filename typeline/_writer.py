@@ -209,10 +209,9 @@ class DelimitedDataWriter(
     ) -> bool | None:
         """Exit this context while closing all open resources, discarding a staged file on error."""
         if __exc_type is not None and self._staged is not None:
-            staged, self._staged = self._staged, None
-            staged.discard()
-            return None
-        self.close()
+            self.discard()
+        else:
+            self.close()
         return None
 
     def write(self, record: RecordType) -> None:
@@ -293,7 +292,8 @@ class DelimitedDataWriter(
     def close(self) -> None:
         """Close all opened resources, first writing the header if it is still to be written.
 
-        A file written with `atomic=True` is then moved into place, unless writing the header fails.
+        A file written with `atomic=True` is then moved into place, even after an error, unless
+        writing the header fails. Call `discard` instead to leave the path as it was.
         """
         staged, self._staged = self._staged, None
         try:
@@ -310,6 +310,19 @@ class DelimitedDataWriter(
         else:
             staged.keep()
 
+    def discard(self) -> None:
+        """Close all opened resources without writing a pending header.
+
+        A file written with `atomic=True` is removed rather than moved into place, so the path is
+        left as it was. Any other file is closed with what has been written to it so far.
+        """
+        staged, self._staged = self._staged, None
+        self._header_pending = False
+        if staged is None:
+            self._handle.close()
+        else:
+            staged.discard()
+
     @SubscriptableClassmethod
     @classmethod
     def from_path(
@@ -324,8 +337,8 @@ class DelimitedDataWriter(
             path: the path to the file to write delimited data to.
             atomic: whether to write a hidden file beside the path and move it into place when the
                 writer is closed, so the path never holds a partial file. Leaving a `with` block by
-                an exception removes the hidden file instead. Pipes and devices are written to in
-                place.
+                an exception, or calling `discard`, removes the hidden file instead. Pipes and
+                devices are written to in place.
             options: the options of the writer, left at the writer's defaults when not given.
         """
         _ = cls(StringIO(), **options)

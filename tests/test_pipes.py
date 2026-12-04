@@ -298,3 +298,59 @@ def test_atomic_writer_writes_a_link_to_a_descriptor_of_a_file_in_place(tmp_path
     assert path.read_text() == TEXT
     assert path.stat().st_ino == inode
     assert sorted(p.name for p in tmp_path.iterdir()) == [link.name, path.name]
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [("dev", "stdout"), ("dev", "fd", "1"), ("proc", "self", "fd", "1")],
+    ids=["dev-stdout", "dev-fd", "proc-fd"],
+)
+def test_atomic_writer_writes_a_descriptor_reached_through_dot_dot_in_place(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], parts: tuple[str, ...]
+) -> None:
+    """Test that a descriptor path climbed to through `..` is still written in place."""
+    if not Path("/", *parts).is_file():
+        pytest.skip(f"/{'/'.join(parts)} is not a file here")
+    real = tmp_path.resolve()
+    path = Path(real, *[".."] * (len(real.parts) - 1), *parts)
+
+    with TsvWriter.from_path[Sample](path, header=True, atomic=True) as writer:
+        writer.write_all(RECORDS)
+
+    assert capfd.readouterr().out == TEXT
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_atomic_writer_writes_a_descriptor_under_a_linked_directory_in_place(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """Test that `/dev/stdout` reached through a symbolic link to `/dev` is written in place."""
+    devices = tmp_path / "devices"
+    devices.symlink_to("/dev")
+
+    with TsvWriter.from_path[Sample](devices / "stdout", header=True, atomic=True) as writer:
+        writer.write_all(RECORDS)
+
+    assert capfd.readouterr().out == TEXT
+    assert [path.name for path in tmp_path.iterdir()] == [devices.name]
+
+
+@pytest.mark.skipif(not Path("/dev/shm").is_dir(), reason="no /dev/shm here")
+def test_atomic_writer_replaces_a_regular_file_under_dev(tmp_path: Path) -> None:
+    """Test that a regular file under `/dev` but not a descriptor is still written atomically."""
+    folder = Path("/dev/shm") / tmp_path.name
+    folder.mkdir()
+    path = folder / "samples.tsv"
+    _ = path.write_text(TEXT)
+    inode = path.stat().st_ino
+
+    try:
+        with TsvWriter.from_path[Sample](path, header=True, atomic=True) as writer:
+            writer.write(Sample("other", 1))
+            assert path.read_text() == TEXT
+        assert path.stat().st_ino != inode
+        assert list(TsvReader.from_path[Sample](path)) == [Sample("other", 1)]
+    finally:
+        for child in folder.iterdir():
+            child.unlink()
+        folder.rmdir()
