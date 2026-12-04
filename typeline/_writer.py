@@ -35,6 +35,8 @@ from ._data_types import field_types
 from ._data_types import find_codec
 from ._data_types import named_extra_columns_type
 from ._data_types import type_name
+from ._files import StagedFile
+from ._files import is_replaceable
 from ._files import open_for_writing
 from ._native import RecordFormatter
 from .codecs import NO_CODECS
@@ -128,6 +130,8 @@ class DelimitedDataWriter(
 
         # Initialize and save internal attributes of this class.
         self._handle: TextIO = handle
+        self._staged: StagedFile | None = None
+        self._atomic: bool = False
         self._comment_prefixes: tuple[str, ...] = comment_prefixes_of(comment_prefixes)
         if not self._comment_prefixes:
             raise ValueError("comment_prefixes must hold at least one prefix!")
@@ -204,8 +208,15 @@ class DelimitedDataWriter(
         __exc_value: BaseException | None,
         __traceback: TracebackType | None,
     ) -> bool | None:
-        """Exit this context while closing all open resources."""
-        self.close()
+        """Exit this context while closing all open resources, or discarding them on an error.
+
+        A writer from `from_path` with `atomic=True` is discarded when the block raises, and any
+        other writer is closed, writing its pending header.
+        """
+        if __exc_type is not None and self._atomic:
+            self.discard()
+        else:
+            self.close()
         return None
 
     def write(self, record: RecordType) -> None:
@@ -284,16 +295,49 @@ class DelimitedDataWriter(
             _ = self._handle.write(f"{text}{linesep}")
 
     def close(self) -> None:
-        """Close all opened resources, first writing the header if it is still to be written."""
+        """Close all opened resources, first writing the header if it is still to be written.
+
+        A file written with `atomic=True` is then moved into place, even after an error, unless
+        writing the header fails. Call `discard` instead to leave the path as it was. Closing again
+        does nothing. A writer must not be closed or discarded from several threads at once.
+        """
+        staged, self._staged = self._staged, None
         try:
             if self._header_pending:
                 self._write_header(self._formatter.extra_names() or [])
-        finally:
+        except BaseException:
+            if staged is None:
+                self._handle.close()
+            else:
+                staged.discard()
+            raise
+        if staged is None:
             self._handle.close()
+        else:
+            staged.keep()
+
+    def discard(self) -> None:
+        """Close all opened resources without writing a pending header, unless already closed.
+
+        A file written with `atomic=True` is removed rather than moved into place, so the path is
+        left as it was. Any other file cannot be restored, since a file written in place was
+        truncated when opened, and what was written to a pipe or device that `atomic=True` writes
+        in place cannot be taken back: it is closed with what has been written to it so far.
+        Discarding after `close` does nothing, so a `finally` block may discard a writer that the
+        `try` block closes. A writer must not be closed or discarded from several threads at once.
+        """
+        staged, self._staged = self._staged, None
+        self._header_pending = False
+        if staged is None:
+            self._handle.close()
+        else:
+            staged.discard()
 
     @SubscriptableClassmethod
     @classmethod
-    def from_path(cls, path: Path | str, /, **options: Unpack[WriterOptions]) -> Self:
+    def from_path(
+        cls, path: Path | str, /, *, atomic: bool = False, **options: Unpack[WriterOptions]
+    ) -> Self:
         """Construct a delimited data writer from a file path.
 
         The file is written as UTF-8, and compressed when its path ends in `.gz`, `.bz2`, or `.xz`.
@@ -301,15 +345,28 @@ class DelimitedDataWriter(
 
         Args:
             path: the path to the file to write delimited data to.
+            atomic: whether to write a temporary file beside the path and move it into place when
+                the writer is closed, so the path never holds a partial file. Its name starts with a
+                dot, which hides it on POSIX systems only. Leaving a `with` block by an exception,
+                or calling `discard`, removes it instead. Pipes and devices, which cannot be
+                replaced, are written in place, so either one closes them without a pending header.
             options: the options of the writer, left at the writer's defaults when not given.
         """
         _ = cls(StringIO(), **options)
-        handle = open_for_writing(path)
+        path = Path(path).expanduser()
+        staged = StagedFile(path) if atomic and is_replaceable(path) else None
+        handle = open_for_writing(path) if staged is None else staged.handle
         try:
-            return cls(handle, **options)
+            writer = cls(handle, **options)
         except BaseException:
-            handle.close()
+            if staged is None:
+                handle.close()
+            else:
+                staged.discard()
             raise
+        writer._staged = staged
+        writer._atomic = atomic
+        return writer
 
 
 def _declared_column_names(

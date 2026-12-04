@@ -118,6 +118,47 @@ with TsvReader.from_path[MyData](f"{path}.gz", header=False) as reader:
     assert list(reader) == [MyData(10, "test1", 0.2)]
 ```
 
+### Writing Atomically
+
+With `atomic=True`, a writer from `from_path` writes a temporary file beside its path and moves it into place when closed, so the path never holds a partial file.
+The temporary file's name starts with a dot, which hides it on POSIX systems only.
+If the `with` block raises, the temporary file is removed and the path is left as it was.
+A generator closed before it finishes raises `GeneratorExit` inside its `with` block, so its temporary file is removed too.
+Breaking out of a loop over a generator does not close it, so call its `close`, e.g. with `contextlib.closing`, to remove the file then.
+
+```python
+from contextlib import suppress
+
+with suppress(RuntimeError), TsvWriter.from_path[MyData](path, atomic=True) as writer:
+    writer.write(MyData(30, "test3", 0.4))
+    raise RuntimeError("the run failed partway")
+
+assert list(TsvReader.from_path[MyData](path)) == records
+```
+
+Outside a `with` block, calling `close` moves the file into place, even after an error, while calling `discard` removes the temporary file and leaves the path as it was.
+Discarding a closed writer does nothing, so a `finally` block can discard whatever the `try` block did not close.
+
+```python
+writer = TsvWriter.from_path[MyData](path, header=True, atomic=True)
+try:
+    writer.write_all(records)
+    writer.close()
+finally:
+    writer.discard()
+
+assert list(TsvReader.from_path[MyData](path)) == records
+```
+
+Nothing appears at the path until the writer is closed, so a program following the file as it grows sees nothing until then.
+A replaced file keeps its permissions, which the temporary file has from the start, but not its owner or hard links, and a symbolic link to it stays a link.
+The temporary file is made in the same directory, so writing atomically needs write access to the directory, not only to the file.
+Pipes and devices, such as FIFOs, `/dev/stdout`, and `NUL` on Windows, cannot be replaced, so they are written in place.
+What was written to them cannot be taken back, so neither `discard` nor an error in the `with` block restores them: either one closes the file with what has been written so far, without a pending header.
+A writer that is never closed or discarded has its temporary file removed when it is garbage collected or the program exits, though not when a forked child process exits.
+As with any buffered file, a forked child inherits records written but not yet flushed and may write them again as it exits, so a child that does not use the writer should leave with `os._exit`.
+A writer must not be closed or discarded from several threads at once.
+
 ### Missing Values
 
 `None` is written as the `none_field`, an empty field by default.

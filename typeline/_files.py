@@ -1,10 +1,18 @@
 import bz2
+import errno
 import gzip
 import io
 import lzma
+import os
 import re
+import stat
+import weakref
 from collections.abc import Callable
+from contextlib import suppress
+from functools import partial
 from pathlib import Path
+from secrets import token_hex
+from typing import IO
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import TextIO
@@ -37,6 +45,13 @@ DECOMPRESSORS: dict[str, Callable[[io.BufferedReader], Any]] = {
 }
 """How to decompress a stream of each compression format, which leaves the stream open."""
 
+COMPRESSORS: dict[str, Callable[[IO[bytes], str], Any]] = {
+    "gzip": lambda sink, name: gzip.GzipFile(filename=name, mode="wb", fileobj=sink),
+    "bzip2": lambda sink, _: bz2.BZ2File(sink, "wb"),
+    "xz": lambda sink, _: lzma.LZMAFile(sink, "wb"),
+}
+"""How to compress into a stream in each format, as a file of a name would be, leaving it open."""
+
 
 class _Prefixed(io.RawIOBase):
     """A stream of bytes already read from a stream, followed by the rest of that stream."""
@@ -61,11 +76,11 @@ class _Prefixed(io.RawIOBase):
 
 
 class _TextFile(io.TextIOWrapper):
-    """UTF-8 text read from an open file, named after the file and closing it when closed."""
+    """UTF-8 text on an open file, named after the file and closing it when closed."""
 
-    def __init__(self, stream: Any, source: io.BufferedReader) -> None:
-        super().__init__(stream, encoding="utf-8-sig", newline="")
-        self._source: io.BufferedReader = source
+    def __init__(self, stream: Any, source: IO[bytes], *, encoding: str) -> None:
+        super().__init__(stream, encoding=encoding, newline="")
+        self._source: IO[bytes] = source
 
     @property
     @override
@@ -123,7 +138,7 @@ def open_for_reading(path: Path | str) -> TextIO:
             (name for name, signature in SIGNATURES.items() if signature.match(start)), None
         )
         buffer: Any = stream if compression is None else DECOMPRESSORS[compression](stream)
-        return _TextFile(buffer, source)
+        return _TextFile(buffer, source, encoding="utf-8-sig")
     except BaseException:
         source.close()
         raise
@@ -136,3 +151,135 @@ def open_for_writing(path: Path | str) -> TextIO:
     opener = Path.open if compression is None else OPENERS[compression]
     handle: TextIO = opener(path, "wt", encoding="utf-8", newline="")
     return handle
+
+
+DESCRIPTORS: tuple[str, ...] = (
+    "/dev/stdin",
+    "/dev/stdout",
+    "/dev/stderr",
+    "/dev/fd/*",
+    "/proc/*/fd/*",
+    "/proc/*/task/*/fd/*",
+)
+"""Paths reaching a file through an open descriptor, which only that descriptor may write."""
+
+
+def is_replaceable(path: Path) -> bool:
+    """Whether a path is a regular file, or nothing yet, rather than a pipe, device, or descriptor.
+
+    A path like `/dev/stdout` can reach a regular file that only an open descriptor may write to, so
+    a path reaching one of the `DESCRIPTORS`, directly or through symbolic links, is never replaced.
+    """
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            return False
+    except FileNotFoundError:
+        return True
+    if os.name != "posix":
+        return True
+    while True:
+        path = path.parent.resolve() / path.name
+        if any(path.match(pattern) for pattern in DESCRIPTORS):
+            return False
+        if not path.is_symlink():
+            return True
+        path = path.parent / path.readlink()
+
+
+STAGING_ATTEMPTS: int = 8
+"""How many names a staged file tries, each with a fresh random token, before giving up."""
+
+
+def _close_and_remove(handle: TextIO, staged: Path, pid: int) -> None:
+    """Close a staged file and remove it, ignoring a failure to close it, unless in a forked child.
+
+    A forked child inherits the cleanup of its parent's staged files, which it must leave alone.
+    """
+    if os.getpid() != pid:
+        return
+    try:
+        with suppress(OSError):
+            handle.close()
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _as_given(error: OSError, given: Path) -> OSError:
+    """An error about a file, reported for the path the caller gave."""
+    return OSError(error.errno, error.strerror, str(given))
+
+
+def _create_beside(target: Path, given: Path, mode: int) -> tuple[IO[bytes], Path]:
+    """Create a new file beside a target, under a name starting with a dot and ending in `.tmp`."""
+    attempts = 0
+    while True:
+        staged = target.with_name(f".{target.name}.{token_hex(4)}.tmp")
+        try:
+            return open(staged, "xb", opener=partial(os.open, mode=mode)), staged
+        except FileExistsError:
+            attempts += 1
+            if attempts == STAGING_ATTEMPTS:
+                raise
+        except OSError as error:
+            raise _as_given(error, given) from error
+
+
+def _copy_mode(target: Path, sink: IO[bytes], staged: Path) -> None:
+    """Give a staged file the permissions of the file it replaces, if that file exists yet."""
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except FileNotFoundError:
+        return
+    if hasattr(os, "fchmod"):
+        os.fchmod(sink.fileno(), mode)
+    else:
+        staged.chmod(mode)
+
+
+class StagedFile:
+    """A file written beside a path, which takes the place of the path only when kept.
+
+    Its name starts with a dot, which hides it on POSIX systems only. It is removed when discarded,
+    or when it is collected or the program exits first, but not when a forked child exits. One
+    replacing a file is made private, then given that file's mode before anything is written.
+    Keeping or discarding it from several threads at once is not safe.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._given: Path = path
+        self._path: Path = path.resolve()
+        if self._path.exists() and not os.access(self._path, os.W_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        sink, staged = _create_beside(self._path, path, 0o600 if self._path.exists() else 0o666)
+        self._staged: Path = staged
+        compression = SUFFIXES.get(path.suffix)
+        try:
+            _copy_mode(self._path, sink, staged)
+            stream = sink if compression is None else COMPRESSORS[compression](sink, str(path))
+            self.handle: TextIO = _TextFile(stream, sink, encoding="utf-8")
+        except BaseException:
+            sink.close()
+            self._staged.unlink()
+            raise
+        self._remove: weakref.finalize[[TextIO, Path, int], StagedFile] = weakref.finalize(
+            self, _close_and_remove, self.handle, self._staged, os.getpid()
+        )
+
+    def keep(self) -> None:
+        """Close the file and move it into place, reporting an error for the path given."""
+        try:
+            try:
+                self.handle.close()
+                _ = self._staged.replace(self._path)
+            except OSError as error:
+                if error.errno is None:
+                    raise
+                raise _as_given(error, self._given) from error
+        except BaseException:
+            _ = self._remove()
+            raise
+        _ = self._remove.detach()
+
+    def discard(self) -> None:
+        """Close and remove the file, leaving the path as it was."""
+        _ = self._remove()

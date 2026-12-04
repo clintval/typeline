@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable
 from collections.abc import Generator
 from contextlib import contextmanager
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -253,3 +254,121 @@ def test_open_for_reading_reads_a_fifo(
     with writing_to_fifo(fifo, compress(TEXT.encode())):
         with open_for_reading(fifo) as handle:
             assert handle.read() == TEXT
+
+
+def test_atomic_writer_writes_a_fifo_in_place(fifo: Path) -> None:
+    """Test that an atomic writer writes into a named pipe, which it cannot replace."""
+    received = bytearray()
+
+    with (
+        reading_from_fifo(fifo, received),
+        TsvWriter.from_path[Sample](fifo, header=True, atomic=True) as writer,
+    ):
+        writer.write_all(RECORDS)
+
+    assert bytes(received).decode() == TEXT.replace("\n", os.linesep)
+    assert [path.name for path in fifo.parent.iterdir()] == [fifo.name]
+
+
+def test_atomic_writer_writes_dev_stdout_in_place_when_it_is_a_file(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Test that `/dev/stdout` is written in place even when standard output is a regular file."""
+    assert Path("/dev/stdout").is_file()
+
+    with TsvWriter.from_path[Sample]("/dev/stdout", header=True, atomic=True) as writer:
+        writer.write_all(RECORDS)
+
+    assert capfd.readouterr().out == TEXT
+
+
+def test_atomic_writer_writes_a_link_to_a_descriptor_of_a_file_in_place(tmp_path: Path) -> None:
+    """Test that a link to the `/dev/fd` path of an open file is written through the descriptor."""
+    path = tmp_path / "samples.tsv"
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT)
+    inode = path.stat().st_ino
+    link = tmp_path / "link.tsv"
+    link.symlink_to(f"/dev/fd/{descriptor}")
+
+    try:
+        with TsvWriter.from_path[Sample](link, header=True, atomic=True) as writer:
+            writer.write_all(RECORDS)
+    finally:
+        os.close(descriptor)
+
+    assert path.read_text() == TEXT
+    assert path.stat().st_ino == inode
+    assert sorted(p.name for p in tmp_path.iterdir()) == [link.name, path.name]
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [("dev", "stdout"), ("dev", "fd", "1"), ("proc", "self", "fd", "1")],
+    ids=["dev-stdout", "dev-fd", "proc-fd"],
+)
+def test_atomic_writer_writes_a_descriptor_reached_through_dot_dot_in_place(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], parts: tuple[str, ...]
+) -> None:
+    """Test that a descriptor path climbed to through `..` is still written in place."""
+    if not Path("/", *parts).is_file():
+        pytest.skip(f"/{'/'.join(parts)} is not a file here")
+    real = tmp_path.resolve()
+    path = Path(real, *[".."] * (len(real.parts) - 1), *parts)
+
+    with TsvWriter.from_path[Sample](path, header=True, atomic=True) as writer:
+        writer.write_all(RECORDS)
+
+    assert capfd.readouterr().out == TEXT
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_atomic_writer_writes_a_descriptor_under_a_linked_directory_in_place(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """Test that `/dev/stdout` reached through a symbolic link to `/dev` is written in place."""
+    devices = tmp_path / "devices"
+    devices.symlink_to("/dev")
+
+    with TsvWriter.from_path[Sample](devices / "stdout", header=True, atomic=True) as writer:
+        writer.write_all(RECORDS)
+
+    assert capfd.readouterr().out == TEXT
+    assert [path.name for path in tmp_path.iterdir()] == [devices.name]
+
+
+@pytest.mark.skipif(not Path("/dev/shm").is_dir(), reason="no /dev/shm here")
+def test_atomic_writer_replaces_a_regular_file_under_dev(tmp_path: Path) -> None:
+    """Test that a regular file under `/dev` but not a descriptor is still written atomically."""
+    folder = Path("/dev/shm") / tmp_path.name
+    folder.mkdir()
+    path = folder / "samples.tsv"
+    _ = path.write_text(TEXT)
+    inode = path.stat().st_ino
+
+    try:
+        with TsvWriter.from_path[Sample](path, header=True, atomic=True) as writer:
+            writer.write(Sample("other", 1))
+            assert path.read_text() == TEXT
+        assert path.stat().st_ino != inode
+        assert list(TsvReader.from_path[Sample](path)) == [Sample("other", 1)]
+    finally:
+        for child in folder.iterdir():
+            child.unlink()
+        folder.rmdir()
+
+
+@pytest.mark.parametrize("ending", ["raise", "discard"])
+def test_atomic_writer_in_place_ends_without_its_pending_header(
+    capfd: pytest.CaptureFixture[str], ending: str
+) -> None:
+    """Test that an atomic writer of a device ends the same way on an error or when discarded."""
+    with (
+        pytest.raises(RuntimeError) if ending == "raise" else nullcontext(),
+        TsvWriter.from_path[Sample]("/dev/stdout", header=True, atomic=True) as writer,
+    ):
+        writer.write_comment("partial")
+        if ending == "raise":
+            raise RuntimeError
+        writer.discard()
+
+    assert capfd.readouterr().out == "# partial\n"
