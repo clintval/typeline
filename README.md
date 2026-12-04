@@ -166,7 +166,8 @@ with TsvReader.from_path[Region](path, header=False) as reader:
 
 A record can instead end with a `NamedExtraColumns[T]` field, which holds those columns as a `dict[str, T]` keyed by their names in the header, in file order.
 Each column is read and written as a field of type `T` would be, codecs included.
-Readers need a header to name the columns, and writers name them in the header after the other fields, as the first record written names them, so every record must name the same columns.
+Readers need a header to name the columns, and writers name them in the header after the other fields.
+By default, the first record written names them, so every record must name the same columns.
 
 ```python
 from dataclasses import field
@@ -183,6 +184,32 @@ path.write_text("size\tall.fr\tall.rf\n187\t4123\t12\n")
 with TsvReader.from_path[Bin](path) as reader:
     assert list(reader) == [Bin(187, {"all.fr": 4123, "all.rf": 12})]
 ```
+
+When records hold different columns, declare them all with `extra_columns`:
+
+```python
+@dataclass
+class Probe:
+    name: str
+    metrics: NamedExtraColumns[float | None] = field(default_factory=dict)
+
+probes = [Probe("p1", {"gc": 0.41}), Probe("p2", {"tm": 61.5, "gc": 0.52})]
+
+with TsvWriter.from_path[Probe](path, header=True, extra_columns=["gc", "tm"]) as writer:
+    writer.write_all(probes)
+
+assert path.read_text() == "name\tgc\ttm\np1\t0.41\t\np2\t0.52\t61.5\n"
+
+with TsvReader.from_path[Probe](path) as reader:
+    assert [probe.metrics for probe in reader] == [
+        {"gc": 0.41, "tm": None},
+        {"gc": 0.52, "tm": 61.5},
+    ]
+```
+
+The header names the declared columns in order, so it can be written before any record.
+A column a record leaves out is written as `None` would be, and reads back as `None` when `T` allows it.
+A column that was not declared is refused with a `ValueError`, as is a record type without a `NamedExtraColumns` field.
 
 ### Counter Columns
 

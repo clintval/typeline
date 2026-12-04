@@ -169,7 +169,8 @@ def test_writer_refuses_to_write_the_header_before_the_first_record() -> None:
 
     message = (
         r"^Cannot write the header of Bin before its first record, which names the columns"
-        + r" of its NamedExtraColumns field 'counts'!$"
+        + r" of its NamedExtraColumns field 'counts'!"
+        + r" Declare them with extra_columns to write the header first\.$"
     )
     with pytest.raises(ValueError, match=message):
         writer.write_header()
@@ -269,3 +270,199 @@ def test_writer_keeps_the_header_to_write_when_it_cannot_be_written() -> None:
             writer.write(Bin(size, {"a\tb": 1}))
 
     assert handle.getvalue() == ""
+
+
+@dataclass
+class Region:
+    """A record with fixed fields and metrics that differ from region to region."""
+
+    name: str
+    passed: bool
+    metrics: NamedExtraColumns[float | bool | None] = field(default_factory=dict)
+
+
+@dataclass
+class Plain:
+    """A record without a field to hold the columns no other field takes."""
+
+    size: int
+
+
+@dataclass
+class Unnamed:
+    """A record that holds the columns no other field takes as text, without names."""
+
+    size: int
+    extra: ExtraColumns = ()
+
+
+def test_writer_writes_declared_columns_in_order_and_leaves_out_missing_ones(
+    tmp_path: Path,
+) -> None:
+    """Test that sparse records write under one header of declared columns, read back as None."""
+    path = tmp_path / "regions.tsv"
+    records = [
+        Region("exon1", False, {"gc": 0.8}),
+        Region("exon2", True, {"tm": 61.5, "gc": 0.4, "tm_passed": True}),
+        Region("exon3", False, {}),
+    ]
+
+    with TsvWriter.from_path[Region](
+        path, header=True, extra_columns=["gc", "tm_passed", "tm"]
+    ) as writer:
+        for record in records:
+            writer.write(record)
+
+    assert path.read_text() == (
+        "name\tpassed\tgc\ttm_passed\ttm\n"
+        + "exon1\tfalse\t0.8\t\t\n"
+        + "exon2\ttrue\t0.4\ttrue\t61.5\n"
+        + "exon3\tfalse\t\t\t\n"
+    )
+
+    with TsvReader.from_path[Region](path) as reader:
+        assert list(reader) == [
+            Region("exon1", False, {"gc": 0.8, "tm_passed": None, "tm": None}),
+            Region("exon2", True, {"gc": 0.4, "tm_passed": True, "tm": 61.5}),
+            Region("exon3", False, {"gc": None, "tm_passed": None, "tm": None}),
+        ]
+
+
+def test_writer_writes_the_header_of_declared_columns_before_any_record() -> None:
+    """Test that declared columns let the header be written before the first record."""
+    handle = StringIO()
+    writer = TsvWriter[Bin](handle, extra_columns=["a.fr", "b.rf"])
+
+    writer.write_header()
+    writer.write(Bin(187, {"b.rf": 12}))
+
+    assert handle.getvalue() == "size\ta.fr\tb.rf\n187\t\t12\n".replace("\n", linesep)
+
+
+@pytest.mark.parametrize("write_all", [True, False])
+def test_writer_without_records_writes_a_header_of_the_declared_columns(
+    tmp_path: Path, write_all: bool
+) -> None:
+    """Test that a header written without records names the declared columns."""
+    path = tmp_path / "bins.tsv"
+
+    with TsvWriter.from_path[Bin](path, header=True, extra_columns=("a.fr",)) as writer:
+        if write_all:
+            writer.write_all([])
+
+    assert path.read_text() == "size\ta.fr\n"
+
+
+def test_writer_writes_all_records_under_the_declared_columns() -> None:
+    """Test that write_all writes sparse records under the declared columns."""
+    handle = StringIO()
+    writer = TsvWriter[Bin](handle, header=True, extra_columns=["a.fr", "b.rf"])
+
+    writer.write_all([Bin(187, {"a.fr": 4123}), Bin(188, {"b.rf": 7})])
+
+    expected = "size\ta.fr\tb.rf\n187\t4123\t\n188\t\t7\n"
+    assert handle.getvalue() == expected.replace("\n", linesep)
+
+
+def test_writer_writes_a_missing_declared_column_as_none() -> None:
+    """Test that a declared column a record leaves out is written as None would be."""
+    handle = StringIO()
+    writer = TsvWriter[Ratios](
+        handle, none_field="NA", codecs={float: nan("?")}, extra_columns=["x", "y"]
+    )
+
+    writer.write(Ratios("a", {"y": float("nan")}))
+
+    assert handle.getvalue() == "a\tNA\t?\n".replace("\n", linesep)
+
+
+def test_writer_writes_declared_columns_without_a_header() -> None:
+    """Test that declared columns keep their places without a header."""
+    handle = StringIO()
+    writer = TsvWriter[Bin](handle, extra_columns=["a.fr", "b.rf"])
+
+    writer.write(Bin(187, {"b.rf": 12}))
+    writer.write(Bin(188, {"a.fr": 3}))
+
+    assert handle.getvalue() == "187\t\t12\n188\t3\t\n".replace("\n", linesep)
+
+
+def test_writer_refuses_a_column_that_was_not_declared() -> None:
+    """Test that a record holding a column that was not declared is refused, and not written."""
+    handle = StringIO()
+    writer = TsvWriter[Bin](handle, extra_columns=["a.fr"])
+
+    message = (
+        r"^The NamedExtraColumns field 'counts' of Bin names columns that were not declared in"
+        + r" extra_columns: \['c\.tandem', 1\]!$"
+    )
+    with pytest.raises(ValueError, match=message):
+        writer.write(Bin(187, {"a.fr": 1, "c.tandem": 2, 1: 3}))  # type: ignore[dict-item]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]
+
+    assert handle.getvalue() == ""
+
+
+def test_writer_with_no_declared_columns_refuses_any_column() -> None:
+    """Test that declaring no extra columns refuses a record that holds one."""
+    handle = StringIO()
+    writer = TsvWriter[Bin](handle, header=True, extra_columns=[])
+
+    writer.write(Bin(187))
+    with pytest.raises(ValueError, match=r"not declared in extra_columns: \['a\.fr'\]!$"):
+        writer.write(Bin(188, {"a.fr": 1}))
+
+    assert handle.getvalue() == "size\n187\n".replace("\n", linesep)
+
+
+def test_writer_names_the_column_when_a_declared_value_cannot_be_written() -> None:
+    """Test that a declared column whose value cannot be written is named in the error."""
+    writer = TsvWriter[Bin](StringIO(), extra_columns=["a.fr"])
+
+    with pytest.raises(ValueError, match=r"^Could not write field 'counts' of type int in column"):
+        writer.write(Bin(187, {"a.fr": object()}))  # type: ignore[dict-item]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]
+
+
+def test_writer_refuses_extra_columns_without_a_named_extra_columns_field() -> None:
+    """Test that extra columns may only be declared for a record with named extra columns."""
+    message = r"^Cannot declare extra_columns for {}, which has no NamedExtraColumns field!$"
+    with pytest.raises(ValueError, match=message.format("Plain")):
+        _ = TsvWriter[Plain](StringIO(), extra_columns=["a"])
+    with pytest.raises(ValueError, match=message.format("Unnamed")):
+        _ = TsvWriter[Unnamed](StringIO(), extra_columns=["a"])
+
+
+@pytest.mark.parametrize("extra_columns", ["a.fr", ["a.fr", 1]])
+def test_writer_refuses_extra_columns_that_are_not_a_sequence_of_strings(
+    extra_columns: str | list[str | int],
+) -> None:
+    """Test that declared columns must be a sequence of strings, and not one string."""
+    message = r"^The extra_columns of Bin must be a sequence of strings, not "
+    with pytest.raises(TypeError, match=message):
+        _ = TsvWriter[Bin](StringIO(), extra_columns=extra_columns)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]
+
+
+def test_writer_refuses_extra_columns_that_repeat_a_name() -> None:
+    """Test that a column may be declared only once."""
+    message = r"^The extra_columns of Bin repeat a name: \['a\.fr'\]!$"
+    with pytest.raises(ValueError, match=message):
+        _ = TsvWriter[Bin](StringIO(), extra_columns=["a.fr", "b.rf", "a.fr"])
+
+
+def test_writer_refuses_extra_columns_named_like_another_field() -> None:
+    """Test that a declared column may not take the name of another field's column."""
+    message = (
+        r"^The NamedExtraColumns field 'counts' of Bin names columns that other fields hold:"
+        + r" \['bin size'\]!$"
+    )
+    with pytest.raises(ValueError, match=message):
+        _ = TsvWriter[Bin](StringIO(), rename={"size": "bin size"}, extra_columns=["bin size"])
+
+
+def test_from_path_refuses_extra_columns_before_opening_the_file(tmp_path: Path) -> None:
+    """Test that from_path refuses bad extra columns without creating the file."""
+    path = tmp_path / "bins.tsv"
+
+    with pytest.raises(ValueError, match=r"^The extra_columns of Bin repeat a name"):
+        _ = TsvWriter.from_path[Bin](path, extra_columns=["a.fr", "a.fr"])
+
+    assert not path.exists()
