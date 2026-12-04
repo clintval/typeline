@@ -125,7 +125,7 @@ impl OutField {
 
 /// A field that holds columns by name, each written as a value of one type.
 ///
-/// Its columns are declared up front, or else named by the first record written.
+/// Its columns are declared up front, or else are those of the first record written.
 struct Named {
     name: Py<PyString>,
     out: Out,
@@ -260,8 +260,8 @@ impl RecordFormatter {
         Ok(line)
     }
 
-    /// The names of the columns a field holds by name, as they were declared or the first record
-    /// written named them: None before then, and none at all for a record without such a field.
+    /// The names of the columns a field holds by name, as declared or as the first record written
+    /// held them: None before then, and none at all for a record without such a field.
     fn extra_names(&self) -> Option<Vec<String>> {
         match &self.named {
             Some(named) => named.keys.get().cloned(),
@@ -480,8 +480,8 @@ impl RecordFormatter {
             })
             .collect::<Vec<_>>();
         Err(PyValueError::new_err(format!(
-            "The NamedExtraColumns field '{}' of {} names columns that were not declared in \
-             extra_columns: {}!",
+            "The NamedExtraColumns field '{}' of {} holds columns that were not declared in \
+             extra_column_names: {}!",
             named.name.bind(py),
             self.record_name,
             PyList::new(py, undeclared)?.repr()?,
