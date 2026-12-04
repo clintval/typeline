@@ -5,7 +5,6 @@ import io
 import lzma
 import os
 import re
-import shutil
 import stat
 import weakref
 from collections.abc import Callable
@@ -186,8 +185,17 @@ def is_replaceable(path: Path) -> bool:
         path = path.parent / path.readlink()
 
 
-def _close_and_remove(handle: TextIO, staged: Path) -> None:
-    """Close a staged file and remove it, ignoring a failure to close it."""
+STAGING_ATTEMPTS: int = 8
+"""How many names a staged file tries, each with a fresh random token, before giving up."""
+
+
+def _close_and_remove(handle: TextIO, staged: Path, pid: int) -> None:
+    """Close a staged file and remove it, ignoring a failure to close it, unless in a forked child.
+
+    A forked child inherits the cleanup of its parent's staged files, which it must leave alone.
+    """
+    if os.getpid() != pid:
+        return
     try:
         with suppress(OSError):
             handle.close()
@@ -195,40 +203,76 @@ def _close_and_remove(handle: TextIO, staged: Path) -> None:
         staged.unlink(missing_ok=True)
 
 
-class StagedFile:
-    """A hidden file written beside a path, which takes the place of the path only when kept.
+def _as_given(error: OSError, given: Path) -> OSError:
+    """An error about a file, reported for the path the caller gave."""
+    return OSError(error.errno, error.strerror, str(given))
 
-    The hidden file is removed when discarded, or when it is collected or the program exits first.
+
+def _create_beside(target: Path, given: Path) -> tuple[IO[bytes], Path]:
+    """Create a new file beside a target, under a name starting with a dot and ending in `.tmp`."""
+    attempts = 0
+    while True:
+        staged = target.with_name(f".{target.name}.{token_hex(4)}.tmp")
+        try:
+            return staged.open("xb"), staged
+        except FileExistsError:
+            attempts += 1
+            if attempts == STAGING_ATTEMPTS:
+                raise
+        except OSError as error:
+            raise _as_given(error, given) from error
+
+
+def _copy_mode(target: Path, sink: IO[bytes], staged: Path) -> None:
+    """Give a staged file the permissions of the file it replaces, if that file exists yet."""
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except FileNotFoundError:
+        return
+    if hasattr(os, "fchmod"):
+        os.fchmod(sink.fileno(), mode)
+    else:
+        staged.chmod(mode)
+
+
+class StagedFile:
+    """A file written beside a path, which takes the place of the path only when kept.
+
+    Its name starts with a dot, which hides it on POSIX systems only. It is removed when discarded,
+    or when it is collected or the program exits first, but not when a forked child exits.
+    Keeping or discarding it from several threads at once is not safe.
     """
 
     def __init__(self, path: Path) -> None:
+        self._given: Path = path
         self._path: Path = path.resolve()
         if self._path.exists() and not os.access(self._path, os.W_OK):
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
-        self._staged: Path = self._path.with_name(f".{self._path.name}.{token_hex(4)}.tmp")
+        sink, staged = _create_beside(self._path, path)
+        self._staged: Path = staged
         compression = SUFFIXES.get(path.suffix)
         try:
-            sink = self._staged.open("xb")
-        except OSError as error:
-            raise OSError(error.errno, error.strerror, str(path)) from error
-        try:
+            _copy_mode(self._path, sink, staged)
             stream = sink if compression is None else COMPRESSORS[compression](sink, str(path))
             self.handle: TextIO = _TextFile(stream, sink, encoding="utf-8")
         except BaseException:
             sink.close()
             self._staged.unlink()
             raise
-        self._remove: weakref.finalize[[TextIO, Path], StagedFile] = weakref.finalize(
-            self, _close_and_remove, self.handle, self._staged
+        self._remove: weakref.finalize[[TextIO, Path, int], StagedFile] = weakref.finalize(
+            self, _close_and_remove, self.handle, self._staged, os.getpid()
         )
 
     def keep(self) -> None:
-        """Close the file and move it into place, with the permissions of any file it replaces."""
+        """Close the file and move it into place, reporting an error for the path given."""
         try:
-            self.handle.close()
-            with suppress(FileNotFoundError):
-                shutil.copymode(self._path, self._staged)
-            _ = self._staged.replace(self._path)
+            try:
+                self.handle.close()
+                _ = self._staged.replace(self._path)
+            except OSError as error:
+                if error.errno is None:
+                    raise
+                raise _as_given(error, self._given) from error
         except BaseException:
             _ = self._remove()
             raise

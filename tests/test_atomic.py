@@ -5,10 +5,13 @@ import gzip
 import lzma
 import os
 import stat
+import subprocess
 import sys
+import textwrap
 from collections.abc import Callable
 from collections.abc import Generator
 from contextlib import closing
+from contextlib import nullcontext
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -280,7 +283,41 @@ def test_writer_in_place_discarded_closes_its_file_without_a_pending_header(
     writer.discard()
     writer.close()
 
-    assert path.read_text() == f"# partial{os.linesep}"
+    assert path.read_bytes() == f"# partial{os.linesep}".encode()
+
+
+def test_writer_in_place_writes_its_pending_header_when_its_with_block_raises(
+    tmp_path: Path,
+) -> None:
+    """Test that a writer without `atomic=True` is closed, not discarded, when its block raises."""
+    path = tmp_path / "samples.tsv"
+
+    with pytest.raises(RunError), TsvWriter.from_path[Sample](path, header=True):
+        raise RunError
+
+    assert path.read_bytes() == f"name\treads{os.linesep}".encode()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_atomic_writer_discarded_in_a_finally_block_keeps_only_a_closed_file(
+    tmp_path: Path, fails: bool
+) -> None:
+    """Test that discarding after closing does nothing, and discarding before removes the file."""
+    path = tmp_path / "samples.tsv"
+    _ = path.write_text(OLD)
+
+    with pytest.raises(RunError) if fails else nullcontext():
+        writer = TsvWriter.from_path[Sample](path, header=True, atomic=True)
+        try:
+            writer.write_all(RECORDS)
+            if fails:
+                raise RunError
+            writer.close()
+        finally:
+            writer.discard()
+
+    assert path.read_text() == (OLD if fails else "name\treads\ntumor\t1200\nnormal\t980\n")
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
 
 
 def test_atomic_writer_never_closed_removes_its_file_when_collected(tmp_path: Path) -> None:
@@ -413,4 +450,157 @@ def test_atomic_writer_refers_to_its_path_when_the_hidden_name_is_too_long(
 
     assert error.value.errno == errno.ENAMETOOLONG
     assert error.value.filename == str(path)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX permissions")
+def test_atomic_writer_gives_its_temporary_file_the_mode_of_the_file_it_replaces(
+    tmp_path: Path,
+) -> None:
+    """Test that a private file's new contents are never readable by others while written."""
+    path = tmp_path / "samples.tsv"
+    _ = path.write_text(OLD)
+    path.chmod(0o600)
+    umask = os.umask(0o022)
+
+    try:
+        with TsvWriter.from_path[Sample](path, atomic=True) as writer:
+            writer.write_all(RECORDS)
+            (staged,) = [p for p in tmp_path.iterdir() if p.name != path.name]
+            assert stat.S_IMODE(staged.stat().st_mode) == 0o600
+    finally:
+        _ = os.umask(umask)
+
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork here")
+def test_atomic_writer_keeps_its_file_when_a_forked_child_exits(tmp_path: Path) -> None:
+    """Test that a forked child exiting normally leaves its parent's temporary file alone."""
+    path = tmp_path / "samples.tsv"
+    script = textwrap.dedent("""
+        import os
+        import sys
+        from dataclasses import dataclass
+
+        from typeline import TsvWriter
+
+        @dataclass
+        class Sample:
+            name: str
+            reads: int
+
+        writer = TsvWriter.from_path[Sample](sys.argv[1], header=True, atomic=True)
+        child = os.fork()
+        if child == 0:
+            sys.exit(0)
+        _, status = os.waitpid(child, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        writer.write(Sample("tumor", 1200))
+        writer.close()
+    """)
+
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(path)], capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert list(TsvReader.from_path[Sample](path)) == [Sample("tumor", 1200)]
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
+def test_atomic_writer_refers_to_its_path_when_a_directory_takes_its_place(
+    tmp_path: Path,
+) -> None:
+    """Test that a failed move into place is reported for the path given, not the hidden file."""
+    path = tmp_path / "samples.tsv"
+    writer = TsvWriter.from_path[Sample](path, atomic=True)
+    writer.write_all(RECORDS)
+    path.mkdir()
+
+    with pytest.raises(OSError) as error:
+        writer.close()
+
+    assert error.value.filename == str(path)
+    assert ".tmp" not in str(error.value)
+    assert isinstance(error.value.__cause__, OSError)
+    assert path.is_dir()
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
+def test_atomic_writer_refers_to_its_path_when_it_cannot_be_flushed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that an error flushing the file as it is kept is reported for the path given."""
+    path = tmp_path / "samples.tsv"
+    writer = TsvWriter.from_path[Sample](path, atomic=True)
+    writer.write_all(RECORDS)
+
+    def refuse() -> None:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(writer._handle, "flush", refuse)  # pyright: ignore[reportPrivateUsage]
+
+    with pytest.raises(OSError) as error:
+        writer.close()
+
+    assert error.value.errno == errno.ENOSPC
+    assert error.value.filename == str(path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_atomic_writer_tries_a_fresh_name_when_its_temporary_name_is_taken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that a temporary name another file already has is skipped, leaving that file alone."""
+    path = tmp_path / "samples.tsv"
+    taken = tmp_path / ".samples.tsv.00000000.tmp"
+    _ = taken.write_text(OLD)
+    tokens = iter(["00000000", "00000001"])
+
+    def token_hex(_length: int) -> str:
+        return next(tokens)
+
+    monkeypatch.setattr("typeline._files.token_hex", token_hex)
+
+    with TsvWriter.from_path[Sample](path, header=True, atomic=True) as writer:
+        writer.write_all(RECORDS)
+
+    assert list(TsvReader.from_path[Sample](path)) == RECORDS
+    assert taken.read_text() == OLD
+    assert sorted(p.name for p in tmp_path.iterdir()) == [taken.name, path.name]
+
+
+def test_atomic_writer_reports_the_temporary_name_when_every_one_is_taken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that giving up on taken temporary names reports the name taken, not the path given."""
+    path = tmp_path / "samples.tsv"
+    taken = tmp_path / ".samples.tsv.00000000.tmp"
+    _ = taken.write_text(OLD)
+
+    def token_hex(_length: int) -> str:
+        return "00000000"
+
+    monkeypatch.setattr("typeline._files.token_hex", token_hex)
+
+    with pytest.raises(FileExistsError) as error:
+        _ = TsvWriter.from_path[Sample](path, atomic=True)
+
+    assert Path(error.value.filename).name == taken.name
+    assert taken.read_text() == OLD
+    assert sorted(p.name for p in tmp_path.iterdir()) == [taken.name]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="NUL is a Windows device")
+def test_atomic_writer_writes_the_nul_device_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that the `NUL` device, which cannot be replaced, is written in place."""
+    monkeypatch.chdir(tmp_path)
+
+    with TsvWriter.from_path[Sample]("NUL", header=True, atomic=True) as writer:
+        writer.write_all(RECORDS)
+        assert list(tmp_path.iterdir()) == []
+
     assert list(tmp_path.iterdir()) == []

@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable
 from collections.abc import Generator
 from contextlib import contextmanager
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -354,3 +355,20 @@ def test_atomic_writer_replaces_a_regular_file_under_dev(tmp_path: Path) -> None
         for child in folder.iterdir():
             child.unlink()
         folder.rmdir()
+
+
+@pytest.mark.parametrize("ending", ["raise", "discard"])
+def test_atomic_writer_in_place_ends_without_its_pending_header(
+    capfd: pytest.CaptureFixture[str], ending: str
+) -> None:
+    """Test that an atomic writer of a device ends the same way on an error or when discarded."""
+    with (
+        pytest.raises(RuntimeError) if ending == "raise" else nullcontext(),
+        TsvWriter.from_path[Sample]("/dev/stdout", header=True, atomic=True) as writer,
+    ):
+        writer.write_comment("partial")
+        if ending == "raise":
+            raise RuntimeError
+        writer.discard()
+
+    assert capfd.readouterr().out == "# partial\n"

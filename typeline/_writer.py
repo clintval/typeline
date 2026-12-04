@@ -131,6 +131,7 @@ class DelimitedDataWriter(
         # Initialize and save internal attributes of this class.
         self._handle: TextIO = handle
         self._staged: StagedFile | None = None
+        self._atomic: bool = False
         self._comment_prefixes: tuple[str, ...] = comment_prefixes_of(comment_prefixes)
         if not self._comment_prefixes:
             raise ValueError("comment_prefixes must hold at least one prefix!")
@@ -207,8 +208,12 @@ class DelimitedDataWriter(
         __exc_value: BaseException | None,
         __traceback: TracebackType | None,
     ) -> bool | None:
-        """Exit this context while closing all open resources, discarding a staged file on error."""
-        if __exc_type is not None and self._staged is not None:
+        """Exit this context while closing all open resources, or discarding them on an error.
+
+        A writer from `from_path` with `atomic=True` is discarded when the block raises, and any
+        other writer is closed, writing its pending header.
+        """
+        if __exc_type is not None and self._atomic:
             self.discard()
         else:
             self.close()
@@ -293,7 +298,8 @@ class DelimitedDataWriter(
         """Close all opened resources, first writing the header if it is still to be written.
 
         A file written with `atomic=True` is then moved into place, even after an error, unless
-        writing the header fails. Call `discard` instead to leave the path as it was.
+        writing the header fails. Call `discard` instead to leave the path as it was. Closing again
+        does nothing. A writer must not be closed or discarded from several threads at once.
         """
         staged, self._staged = self._staged, None
         try:
@@ -311,10 +317,14 @@ class DelimitedDataWriter(
             staged.keep()
 
     def discard(self) -> None:
-        """Close all opened resources without writing a pending header.
+        """Close all opened resources without writing a pending header, unless already closed.
 
         A file written with `atomic=True` is removed rather than moved into place, so the path is
-        left as it was. Any other file is closed with what has been written to it so far.
+        left as it was. Any other file cannot be restored, since a file written in place was
+        truncated when opened, and what was written to a pipe or device that `atomic=True` writes
+        in place cannot be taken back: it is closed with what has been written to it so far.
+        Discarding after `close` does nothing, so a `finally` block may discard a writer that the
+        `try` block closes. A writer must not be closed or discarded from several threads at once.
         """
         staged, self._staged = self._staged, None
         self._header_pending = False
@@ -335,10 +345,11 @@ class DelimitedDataWriter(
 
         Args:
             path: the path to the file to write delimited data to.
-            atomic: whether to write a hidden file beside the path and move it into place when the
-                writer is closed, so the path never holds a partial file. Leaving a `with` block by
-                an exception, or calling `discard`, removes the hidden file instead. Pipes and
-                devices are written to in place.
+            atomic: whether to write a temporary file beside the path and move it into place when
+                the writer is closed, so the path never holds a partial file. Its name starts with a
+                dot, which hides it on POSIX systems only. Leaving a `with` block by an exception,
+                or calling `discard`, removes it instead. Pipes and devices, which cannot be
+                replaced, are written in place, so either one closes them without a pending header.
             options: the options of the writer, left at the writer's defaults when not given.
         """
         _ = cls(StringIO(), **options)
@@ -354,6 +365,7 @@ class DelimitedDataWriter(
                 staged.discard()
             raise
         writer._staged = staged
+        writer._atomic = atomic
         return writer
 
 
