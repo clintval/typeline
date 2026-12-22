@@ -117,7 +117,7 @@ def test_from_path_with_the_record_type_as_an_argument(tmp_path: Path) -> None:
     with pytest.raises(
         TypeError, match=r"^CsvWriter.from_path must be subscripted with a dataclass"
     ):
-        CsvWriter.from_path(tmp_path / "test.csv", MyData)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]
+        CsvWriter.from_path(tmp_path / "test.csv", MyData)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[no-matching-overload]
     assert not (tmp_path / "test.csv").exists()
 
 
@@ -151,7 +151,7 @@ def test_from_path_subscripted_twice(tmp_path: Path) -> None:
 def test_from_path_with_an_unknown_keyword(tmp_path: Path) -> None:
     """Test that from_path keeps the signature of the classmethod it wraps."""
     with pytest.raises(TypeError, match=r"unexpected keyword argument 'nonefield'"):
-        CsvWriter.from_path[MyData](tmp_path / "test.csv", nonefield=".")  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[unknown-argument]
+        CsvWriter.from_path[MyData](tmp_path / "test.csv", nonefield=".")  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]
 
 
 def test_from_path_subscripted_with_a_non_dataclass(tmp_path: Path) -> None:
@@ -197,7 +197,7 @@ def test_from_path_with_an_unknown_keyword_leaves_an_existing_file_alone(tmp_pat
     """Test that from_path refuses unknown options before it opens, and so empties, the file."""
     _ = (tmp_path / "test.csv").write_text("keep me\n")
     with pytest.raises(TypeError, match=r"unexpected keyword argument 'nonefield'"):
-        CsvWriter.from_path[MyData](tmp_path / "test.csv", nonefield=".")  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[unknown-argument]
+        CsvWriter.from_path[MyData](tmp_path / "test.csv", nonefield=".")  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]
     assert (tmp_path / "test.csv").read_text() == "keep me\n"
 
 
