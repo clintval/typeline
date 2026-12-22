@@ -142,7 +142,7 @@ def test_from_path_subscripted_twice(csv_path: Path) -> None:
 def test_from_path_with_an_unknown_keyword(csv_path: Path) -> None:
     """Test that from_path keeps the signature of the classmethod it wraps."""
     with pytest.raises(TypeError, match=r"unexpected keyword argument 'headr'"):
-        CsvReader.from_path[MyData](csv_path, headr=True)  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[unknown-argument]
+        CsvReader.from_path[MyData](csv_path, headr=True)  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]
 
 
 def test_from_path_subscripted_with_a_non_dataclass(tmp_path: Path) -> None:
