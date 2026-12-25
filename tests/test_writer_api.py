@@ -38,6 +38,10 @@ class MyCsvWriter(CsvWriter[RecordType]):
     """A custom comma-delimited writer."""
 
 
+class PipeWriter(DelimitedDataWriter[RecordType], delimiter="|"):
+    """A pipe-delimited writer."""
+
+
 RECORD: MyData = MyData(field1=1, field2=None)
 
 
@@ -66,6 +70,33 @@ def test_from_path_on_a_generic_subclass(tmp_path: Path) -> None:
         writer.write(RECORD)
 
     assert (tmp_path / "test.csv").read_text() == "1,\n"
+
+
+def test_from_path_on_a_writer_with_another_delimiter(tmp_path: Path) -> None:
+    """Test that from_path on a writer with its own delimiter is typed as the base writer."""
+    with PipeWriter.from_path[MyData](tmp_path / "test.psv") as writer:
+        _ = assert_type(writer, DelimitedDataWriter[MyData])
+        writer.write(RECORD)
+
+    assert (tmp_path / "test.psv").read_text() == "1|\n"
+
+
+def test_from_path_on_a_writer_class_given_as_an_argument(tmp_path: Path) -> None:
+    """Test that from_path is typed by the annotation of a class whose record type is not known."""
+    path = tmp_path / "test.csv"
+
+    def write_csv(writer_class: type[CsvWriter[Any]]) -> None:
+        with writer_class.from_path[MyData](path) as writer:
+            assert_type(writer, CsvWriter[MyData]).write(RECORD)
+
+    def write_any(writer_class: type[DelimitedDataWriter[Any]]) -> None:
+        with writer_class.from_path[MyData](path) as writer:
+            assert_type(writer, DelimitedDataWriter[MyData]).write(RECORD)
+
+    write_csv(MyCsvWriter)
+    assert path.read_text() == "1,\n"
+    write_any(CsvWriter)
+    assert path.read_text() == "1,\n"
 
 
 def test_constructor_subscripted_with_a_dataclass_writes_to_any_text_stream() -> None:
@@ -158,7 +189,7 @@ def test_from_path_subscripted_with_a_non_dataclass(tmp_path: Path) -> None:
     """Test that from_path subscripted with a non-dataclass is refused before creating the file."""
     message = r"^CsvWriter.from_path must be subscripted with a dataclass, not <class 'int'>!"
     with pytest.raises(TypeError, match=message):
-        CsvWriter.from_path[int](tmp_path / "test.csv")  # type: ignore[type-var]  # pyright: ignore[reportCallIssue, reportArgumentType]  # ty: ignore[invalid-argument-type]
+        CsvWriter.from_path[int](tmp_path / "test.csv")  # type: ignore[type-var]  # pyright: ignore[reportArgumentType, reportUnusedCallResult]  # ty: ignore[invalid-argument-type]
     assert not (tmp_path / "test.csv").exists()
 
 

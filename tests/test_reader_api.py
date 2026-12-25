@@ -41,6 +41,10 @@ class MyCsvReader(CsvReader[RecordType]):
     """A custom comma-delimited reader."""
 
 
+class PipeReader(DelimitedDataReader[RecordType], delimiter="|"):
+    """A pipe-delimited reader."""
+
+
 EXPECTED: list[MyData] = [MyData(field1=1, field2="name")]
 
 
@@ -82,6 +86,29 @@ def test_from_path_on_a_generic_subclass(csv_path: Path) -> None:
         assert type(reader) is MyCsvReader[MyData]
         assert isinstance(reader, MyCsvReader)
         assert list(reader) == EXPECTED
+
+
+def test_from_path_on_a_reader_with_another_delimiter(tmp_path: Path) -> None:
+    """Test that from_path on a reader with its own delimiter is typed as the base reader."""
+    path = tmp_path / "test.psv"
+    _ = path.write_text("field1|field2\n1|name\n")
+    with PipeReader.from_path[MyData](path) as reader:
+        _ = assert_type(reader, DelimitedDataReader[MyData])
+        assert list(reader) == EXPECTED
+
+
+def test_from_path_on_a_reader_class_given_as_an_argument(csv_path: Path) -> None:
+    """Test that from_path is typed by the annotation of a class whose record type is not known."""
+
+    def read_csv(reader_class: type[CsvReader[Any]]) -> list[MyData]:
+        with reader_class.from_path[MyData](csv_path) as reader:
+            return list(assert_type(reader, CsvReader[MyData]))
+
+    def read_any(reader_class: type[DelimitedDataReader[Any]]) -> list[MyData]:
+        with reader_class.from_path[MyData](csv_path) as reader:
+            return list(assert_type(reader, DelimitedDataReader[MyData]))
+
+    assert read_csv(MyCsvReader) == read_any(CsvReader) == EXPECTED
 
 
 def test_constructor_subscripted_with_a_dataclass(csv_path: Path) -> None:
@@ -150,7 +177,7 @@ def test_from_path_subscripted_with_a_non_dataclass(tmp_path: Path) -> None:
     missing = tmp_path / "does-not-exist.csv"
     message = r"^CsvReader.from_path must be subscripted with a dataclass, not <class 'int'>!"
     with pytest.raises(TypeError, match=message):
-        CsvReader.from_path[int](missing)  # type: ignore[type-var]  # pyright: ignore[reportCallIssue, reportArgumentType]  # ty: ignore[invalid-argument-type]
+        CsvReader.from_path[int](missing)  # type: ignore[type-var]  # pyright: ignore[reportArgumentType, reportUnusedCallResult]  # ty: ignore[invalid-argument-type]
 
 
 def test_constructor_without_a_subscript(csv_path: Path) -> None:

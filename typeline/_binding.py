@@ -8,6 +8,7 @@ from typing import Callable
 from typing import ClassVar
 from typing import Concatenate
 from typing import Generic
+from typing import Literal
 from typing import ParamSpec
 from typing import TypeVar
 from typing import cast
@@ -35,6 +36,16 @@ OwnerType = TypeVar("OwnerType", covariant=True)
 ConstructorParams = ParamSpec("ConstructorParams")
 """The parameters of a subscriptable classmethod, after the record type is bound."""
 
+Kind = TypeVar("Kind", covariant=True)
+"""The type variable for the tag that keeps the overloads for each kind of owner apart."""
+
+TsvReaderType = TypeVar("TsvReaderType", bound="TsvReader[Any]")
+CsvReaderType = TypeVar("CsvReaderType", bound="CsvReader[Any]")
+TsvWriterType = TypeVar("TsvWriterType", bound="TsvWriter[Any]")
+CsvWriterType = TypeVar("CsvWriterType", bound="CsvWriter[Any]")
+DelimitedDataReaderType = TypeVar("DelimitedDataReaderType", bound="DelimitedDataReader[Any]")
+DelimitedDataWriterType = TypeVar("DelimitedDataWriterType", bound="DelimitedDataWriter[Any]")
+"""The type variables for an owner of each kind."""
 
 FixedType = TypeVar("FixedType", bound="FixedRecordType")
 """The type variable for a reader or writer class fixed to one record type."""
@@ -120,7 +131,7 @@ def unbound_name(cls: type[Any]) -> str:
     ).__name__
 
 
-class BoundSubscriptableClassmethod(Generic[OwnerType, ConstructorParams]):
+class BoundSubscriptableClassmethod(Generic[OwnerType, ConstructorParams, Kind]):
     """A subscriptable classmethod bound to its class, awaiting a record type."""
 
     def __init__(self, owner: Any, func: Callable[..., Any], name: str) -> None:
@@ -131,37 +142,37 @@ class BoundSubscriptableClassmethod(Generic[OwnerType, ConstructorParams]):
 
     @overload
     def __getitem__(
-        self: "BoundSubscriptableClassmethod[type[TsvReader[Any]], ConstructorParams]",
+        self: "BoundSubscriptableClassmethod[Any, ConstructorParams, Literal['TsvReader']]",
         record_type: type[RecordType],
     ) -> "Callable[ConstructorParams, TsvReader[RecordType]]": ...
 
     @overload
     def __getitem__(
-        self: "BoundSubscriptableClassmethod[type[CsvReader[Any]], ConstructorParams]",
+        self: "BoundSubscriptableClassmethod[Any, ConstructorParams, Literal['CsvReader']]",
         record_type: type[RecordType],
     ) -> "Callable[ConstructorParams, CsvReader[RecordType]]": ...
 
     @overload
     def __getitem__(
-        self: "BoundSubscriptableClassmethod[type[TsvWriter[Any]], ConstructorParams]",
+        self: "BoundSubscriptableClassmethod[Any, ConstructorParams, Literal['TsvWriter']]",
         record_type: type[RecordType],
     ) -> "Callable[ConstructorParams, TsvWriter[RecordType]]": ...
 
     @overload
     def __getitem__(
-        self: "BoundSubscriptableClassmethod[type[CsvWriter[Any]], ConstructorParams]",
+        self: "BoundSubscriptableClassmethod[Any, ConstructorParams, Literal['CsvWriter']]",
         record_type: type[RecordType],
     ) -> "Callable[ConstructorParams, CsvWriter[RecordType]]": ...
 
     @overload
     def __getitem__(
-        self: "BoundSubscriptableClassmethod[type[DelimitedDataReader[Any]], ConstructorParams]",
+        self: "BoundSubscriptableClassmethod[Any, ConstructorParams, Literal['Reader']]",
         record_type: type[RecordType],
     ) -> "Callable[ConstructorParams, DelimitedDataReader[RecordType]]": ...
 
     @overload
     def __getitem__(
-        self: "BoundSubscriptableClassmethod[type[DelimitedDataWriter[Any]], ConstructorParams]",
+        self: "BoundSubscriptableClassmethod[Any, ConstructorParams, Literal['Writer']]",
         record_type: type[RecordType],
     ) -> "Callable[ConstructorParams, DelimitedDataWriter[RecordType]]": ...
 
@@ -179,7 +190,7 @@ class BoundSubscriptableClassmethod(Generic[OwnerType, ConstructorParams]):
 
     @overload
     def __call__(
-        self: "BoundSubscriptableClassmethod[type[FixedType], ConstructorParams]",
+        self: "BoundSubscriptableClassmethod[type[FixedType], ConstructorParams, Any]",
         *args: ConstructorParams.args,
         **kwargs: ConstructorParams.kwargs,
     ) -> FixedType: ...
@@ -234,7 +245,50 @@ class SubscriptableClassmethod(Generic[ConstructorParams]):
     def __set_name__(self, owner: type[Any], name: str) -> None:
         self._name = name
 
+    @overload
     def __get__(
-        self, obj: object, owner: type[OwnerType]
-    ) -> BoundSubscriptableClassmethod[type[OwnerType], ConstructorParams]:
+        self, obj: object, owner: type[TsvReaderType]
+    ) -> BoundSubscriptableClassmethod[
+        type[TsvReaderType], ConstructorParams, Literal["TsvReader"]
+    ]: ...
+
+    @overload
+    def __get__(
+        self, obj: object, owner: type[CsvReaderType]
+    ) -> BoundSubscriptableClassmethod[
+        type[CsvReaderType], ConstructorParams, Literal["CsvReader"]
+    ]: ...
+
+    @overload
+    def __get__(
+        self, obj: object, owner: type[TsvWriterType]
+    ) -> BoundSubscriptableClassmethod[
+        type[TsvWriterType], ConstructorParams, Literal["TsvWriter"]
+    ]: ...
+
+    @overload
+    def __get__(
+        self, obj: object, owner: type[CsvWriterType]
+    ) -> BoundSubscriptableClassmethod[
+        type[CsvWriterType], ConstructorParams, Literal["CsvWriter"]
+    ]: ...
+
+    @overload
+    def __get__(
+        self, obj: object, owner: type[DelimitedDataReaderType]
+    ) -> BoundSubscriptableClassmethod[
+        type[DelimitedDataReaderType], ConstructorParams, Literal["Reader"]
+    ]: ...
+
+    @overload
+    def __get__(
+        self, obj: object, owner: type[DelimitedDataWriterType]
+    ) -> BoundSubscriptableClassmethod[
+        type[DelimitedDataWriterType], ConstructorParams, Literal["Writer"]
+    ]: ...
+
+    def __get__(
+        self, obj: object, owner: type[Any]
+    ) -> BoundSubscriptableClassmethod[Any, ConstructorParams, Any]:
+        """Bind to the class accessed on, tagged for type checkers with the kind of class it is."""
         return BoundSubscriptableClassmethod(owner, self._func, self._name)
